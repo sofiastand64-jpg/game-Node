@@ -1,0 +1,1986 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEON STACK</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: #05050a; overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+    -ms-user-select: none; -moz-user-select: none;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 40%, #10101e 0%, #05050a 70%);
+  }
+  canvas {
+    display: block;
+    user-select: none; -webkit-user-select: none;
+    cursor: none;
+    image-rendering: auto;
+    box-shadow: 0 0 60px rgba(0,229,255,0.12), 0 0 120px rgba(255,46,151,0.08);
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+(function(){
+'use strict';
+
+/* ============================================================
+   КОНСТАНТЫ И ПАЛИТРА
+   ============================================================ */
+const W = 1280, H = 720;
+const COL = {
+  bg:      '#0a0a12',
+  bg2:     '#0e0e1c',
+  cyan:    '#00e5ff',
+  magenta: '#ff2e97',
+  amber:   '#ffb84d',
+  green:   '#39ff88',
+  red:     '#ff3b5c',
+  dim:     '#2a2a44',
+  text:    '#bfe9f5',
+  white:   '#e8faff'
+};
+const FONT_MONO = "'Courier New', Courier, monospace";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* ============================================================
+   УТИЛИТЫ
+   ============================================================ */
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function rand(a,b){ return a+Math.random()*(b-a); }
+function randInt(a,b){ return Math.floor(rand(a,b+1)); }
+function dist(x1,y1,x2,y2){ const dx=x2-x1, dy=y2-y1; return Math.sqrt(dx*dx+dy*dy); }
+function pointInRect(px,py,r){ return px>=r.x && px<=r.x+r.w && py>=r.y && py<=r.y+r.h; }
+
+function roundRect(c,x,y,w,h,r){
+  r = Math.min(r, w/2, h/2);
+  c.beginPath();
+  c.moveTo(x+r,y);
+  c.arcTo(x+w,y,x+w,y+h,r);
+  c.arcTo(x+w,y+h,x,y+h,r);
+  c.arcTo(x,y+h,x,y,r);
+  c.arcTo(x,y,x+w,y,r);
+  c.closePath();
+}
+
+/* Скошенный прямоугольник (чипы) */
+function cutRectPath(c,x,y,w,h,cut){
+  c.beginPath();
+  c.moveTo(x+cut,y);
+  c.lineTo(x+w,y);
+  c.lineTo(x+w,y+h-cut);
+  c.lineTo(x+w-cut,y+h);
+  c.lineTo(x,y+h);
+  c.lineTo(x,y+cut);
+  c.closePath();
+}
+
+/* ============================================================
+   ЗВУК (Web Audio API, опционально)
+   ============================================================ */
+const Sound = {
+  ac: null,
+  init(){
+    if(!this.ac){
+      try { this.ac = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){}
+    }
+    if(this.ac && this.ac.state === 'suspended') this.ac.resume();
+  },
+  tone(freq, dur, type, vol){
+    if(!this.ac) return;
+    try{
+      const o = this.ac.createOscillator();
+      const g = this.ac.createGain();
+      o.type = type || 'square';
+      o.frequency.value = freq;
+      g.gain.value = vol || 0.05;
+      o.connect(g); g.connect(this.ac.destination);
+      const t = this.ac.currentTime;
+      g.gain.setValueAtTime(g.gain.value, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.start(t); o.stop(t + dur);
+    }catch(e){}
+  },
+  click(){ this.tone(660, 0.06, 'square', 0.04); },
+  good(){ this.tone(880, 0.12, 'sine', 0.07); setTimeout(()=>this.tone(1320,0.18,'sine',0.07),90); },
+  bad(){ this.tone(180, 0.22, 'sawtooth', 0.08); setTimeout(()=>this.tone(120,0.3,'sawtooth',0.08),120); },
+  snap(){ this.tone(1000, 0.05, 'triangle', 0.05); }
+};
+
+/* ============================================================
+   СОСТОЯНИЕ ИГРЫ
+   ============================================================ */
+const Game = {
+  scene: 'splash',      // splash | dialog | hack | result | gameover | win | credits
+  ice: 3, maxIce: 3,
+  access: 0,
+  chapter: 0,
+  taskIndex: 0,
+  time: 0,
+  glitch: 0,
+  failed: false,
+  loseReason: '',
+  pauseForDialog: false,
+  dialogQueue: [],
+  dialogCurrent: null,
+  dialogCharIndex: 0,
+  dialogTimer: 0,
+  transition: 0,
+  screenShake: 0,
+  activeTask: null,
+  resultTimer: 0,
+  resultCorrect: false,
+  resultText: '',
+  winTimer: 0,
+  creditsY: 0
+};
+
+/* Главы */
+const CHAPTERS = [
+  { name: 'ГЛАВА I · ПЕРИФЕРИЯ',   col: COL.cyan },
+  { name: 'ГЛАВА II · ЯДРО',       col: COL.magenta },
+  { name: 'ГЛАВА III · БАШНЯ КОРПОРАЦИИ', col: COL.amber }
+];
+
+/* ============================================================
+   ЗАДАЧИ (13 взломов, все 7 тем Node.js)
+   type: 'choice' | 'drag'
+   ============================================================ */
+const TASKS = [
+  // ---------- ГЛАВА 1: ПЕРИФЕРИЯ ----------
+  {
+    chapter: 0, type: 'choice', topic: 'Node.js и модули',
+    node: 'ПЕРИФЕРИЙНЫЙ РОУТЕР · УЗЕЛ 01',
+    question: 'Как в Node.js подключить встроенный модуль http?',
+    options: [
+      { t: "const http = require('http');", ok: true },
+      { t: "import http from 'http';", ok: false },
+      { t: "const http = window.http;", ok: false },
+      { t: "const http = document.http;", ok: false }
+    ],
+    hint: 'В Node.js используется CommonJS: require().',
+    reward: 10
+  },
+  {
+    chapter: 0, type: 'choice', topic: 'Глобальные объекты',
+    node: 'ЛОМБАРД · ТЕРМИНАЛ 02',
+    question: 'Что вернёт __dirname в файле /home/stack/app.js?',
+    options: [
+      { t: "'/home/stack'", ok: true },
+      { t: "'/home/stack/app.js'", ok: false },
+      { t: "'app.js'", ok: false },
+      { t: "process.cwd()", ok: false }
+    ],
+    hint: '__dirname — путь к каталогу, __filename — к файлу.',
+    reward: 10
+  },
+  {
+    chapter: 0, type: 'drag', topic: 'Файловая система (fs)',
+    node: 'КАМЕРА НАБЛЮДЕНИЯ · УЗЕЛ 03',
+    question: 'Собери код чтения файла конфига в UTF-8:',
+    slots: ["const fs = ", ".readFileSync(", ", ", ");"],
+    chips: ["require('fs')", "'config.json'", "'utf8'", "writeFile", "require('http')", "JSON.parse"],
+    answer: ["require('fs')", "'config.json'", "'utf8'"],
+    hint: 'fs.readFileSync(путь, кодировка).',
+    reward: 15
+  },
+  {
+    chapter: 0, type: 'choice', topic: 'Файловая система (fs)',
+    node: 'ПОДПОЛЬНЫЙ КЛУБ · УЗЕЛ 04',
+    question: 'Чем fs.writeFileSync отличается от fs.readFileSync?',
+    options: [
+      { t: 'writeFileSync записывает данные в файл, readFileSync читает', ok: true },
+      { t: 'writeFileSync читает, readFileSync пишет', ok: false },
+      { t: 'Они делают одно и то же', ok: false },
+      { t: 'writeFileSync работает только в браузере', ok: false }
+    ],
+    hint: 'Названия говорящие: write — писать, read — читать.',
+    reward: 10
+  },
+  {
+    chapter: 0, type: 'choice', topic: 'События и EventEmitter',
+    node: 'ПЕРИФЕРИЯ · УЗЕЛ 05',
+    question: 'Как подписаться на событие у EventEmitter?',
+    options: [
+      { t: "emitter.on('data', handler);", ok: true },
+      { t: "emitter.emit('data', handler);", ok: false },
+      { t: "emitter.add('data', handler);", ok: false },
+      { t: "emitter.listen('data', handler);", ok: false }
+    ],
+    hint: '.on() — подписка, .emit() — генерация события.',
+    reward: 10
+  },
+
+  // ---------- ГЛАВА 2: ЯДРО ----------
+  {
+    chapter: 1, type: 'drag', topic: 'HTTP-сервер',
+    node: 'СЕРВЕРНАЯ · УЗЕЛ 06',
+    question: 'Собери создание HTTP-сервера:',
+    slots: ["const server = ", ".createServer(", " => { ", " });"],
+    chips: ["http", "(req, res)", "res.end('ok')", "require('fs')", "server.listen", "JSON.stringify"],
+    answer: ["http", "(req, res)", "res.end('ok')"],
+    hint: 'http.createServer((req, res) => { ... }).',
+    reward: 20
+  },
+  {
+    chapter: 1, type: 'choice', topic: 'HTTP-сервер',
+    node: 'СЕРВЕРНАЯ · УЗЕЛ 07',
+    question: 'Что содержит req.url в обработчике http.createServer?',
+    options: [
+      { t: 'Путь запроса, например /api/data', ok: true },
+      { t: 'IP-адрес клиента', ok: false },
+      { t: 'Тело запроса', ok: false },
+      { t: 'Номер порта сервера', ok: false }
+    ],
+    hint: 'req.url — строка пути из HTTP-запроса.',
+    reward: 15
+  },
+  {
+    chapter: 1, type: 'choice', topic: 'HTTP-сервер',
+    node: 'СЕРВЕРНАЯ · УЗЕЛ 08',
+    question: 'Какой метод отправляет заголовки ответа?',
+    options: [
+      { t: 'res.writeHead(200, {"Content-Type":"text/plain"})', ok: true },
+      { t: 'res.end(200)', ok: false },
+      { t: 'res.header(200)', ok: false },
+      { t: 'req.writeHead(200)', ok: false }
+    ],
+    hint: 'writeHead задаёт статус и заголовки, end — завершает ответ.',
+    reward: 15
+  },
+  {
+    chapter: 1, type: 'drag', topic: 'JSON и данные',
+    node: 'ЯДРО · УЗЕЛ 09',
+    question: 'Собери разбор JSON-конфига:',
+    slots: ["const cfg = ", "(", ");"],
+    chips: ["JSON.parse", "fs.readFileSync('cfg.json','utf8')", "JSON.stringify", "require('http')", "process.exit"],
+    answer: ["JSON.parse", "fs.readFileSync('cfg.json','utf8')"],
+    hint: 'JSON.parse(строка) превращает текст в объект.',
+    reward: 20
+  },
+  {
+    chapter: 1, type: 'choice', topic: 'JSON и данные',
+    node: 'ЯДРО · УЗЕЛ 10',
+    question: 'Что вернёт JSON.stringify({a:1})?',
+    options: [
+      { t: 'Строку \'{"a":1}\'', ok: true },
+      { t: 'Объект {a:1}', ok: false },
+      { t: 'Число 1', ok: false },
+      { t: 'undefined', ok: false }
+    ],
+    hint: 'stringify — объект в строку, parse — строка в объект.',
+    reward: 15
+  },
+
+  // ---------- ГЛАВА 3: БАШНЯ ----------
+  {
+    chapter: 2, type: 'choice', topic: 'Асинхронность (базово)',
+    node: 'БАШНЯ · УЗЕЛ 11',
+    question: 'Что выведет код: console.log(1); setTimeout(()=>console.log(2),0); console.log(3);',
+    options: [
+      { t: '1, 3, 2', ok: true },
+      { t: '1, 2, 3', ok: false },
+      { t: '2, 1, 3', ok: false },
+      { t: '3, 1, 2', ok: false }
+    ],
+    hint: 'setTimeout с 0 мс всё равно уходит в очередь событий.',
+    reward: 20
+  },
+  {
+    chapter: 2, type: 'choice', topic: 'Основы ошибок',
+    node: 'БАШНЯ · УЗЕЛ 12',
+    question: 'Как поймать ошибку в синхронном коде Node.js?',
+    options: [
+      { t: 'try { ... } catch (e) { ... }', ok: true },
+      { t: 'catch { ... } try { ... }', ok: false },
+      { t: 'throw { ... }', ok: false },
+      { t: 'error.on(...)', ok: false }
+    ],
+    hint: 'try/catch — стандартная конструкция обработки ошибок.',
+    reward: 20
+  },
+  {
+    chapter: 2, type: 'drag', topic: 'Асинхронность (базово)',
+    node: 'ГЕЛИОС-ЯДРО · ФИНАЛЬНЫЙ ВЗЛОМ',
+    question: 'Собери вызов асинхронной функции с колбэком:',
+    slots: ["setTimeout(", ", ", ");"],
+    chips: ["() => { console.log('boom'); }", "1000", "JSON.parse", "require('fs')", "try", "process.exit"],
+    answer: ["() => { console.log('boom'); }", "1000"],
+    hint: 'setTimeout(функция, задержка).',
+    reward: 30
+  }
+];
+
+/* ============================================================
+   ДИАЛОГИ И СЮЖЕТ
+   ============================================================ */
+const SPEAKERS = {
+  null:  { name: 'НУЛЬ',        col: COL.cyan,    av: 'null'  },
+  stack: { name: 'СТЕК',        col: COL.magenta, av: 'stack' },
+  vex:   { name: 'МИСС ВЕКС',   col: COL.red,     av: 'vex'   },
+  old:   { name: 'СТАРИК',      col: COL.amber,   av: 'old'   },
+  core:  { name: 'ГЕЛИОС-ЯДРО', col: COL.red,     av: 'core'  }
+};
+
+/* Сюжетные вставки перед задачами (по индексу задачи) */
+const STORY = {
+  0: [
+    { s:'null',  t:'Стек. Ты слышишь меня? Это Нуль. Я — то, что осталось от твоего старого инфо-канала.' },
+    { s:'null',  t:'ГЕЛИОС держит городские сети в кулаке. Терминалы на улицах — их глаза. Начнём с периферии.' },
+    { s:'stack', t:'Я в деле. Что первым?' },
+    { s:'null',  t:'Роутер у ломбарда. Взломай его — и я дам тебе первый фрагмент ключа. Node.js — твой язык.' }
+  ],
+  1: [
+    { s:'null',  t:'Первый узел пал. Но ГЕЛИОС уже чешет логи. Держи темп.' }
+  ],
+  2: [
+    { s:'old',   t:'Эй, Стек! Это Старик из клуба. Камеры над входом смотрят прямо на меня. Помоги.' },
+    { s:'stack', t:'Держись, старик. Сейчас я их ослеплю.' }
+  ],
+  4: [
+    { s:'null',  t:'Периферия почти твоя. Остался один узел до перехода в Ядро.' }
+  ],
+  5: [
+    { s:'null',  t:'Мы в Ядре. Слышишь гул? Это серверные стойки. Здесь пахнет деньгами ГЕЛИОС.' },
+    { s:'stack', t:'Их http-серверы. Найду дыру.' }
+  ],
+  7: [
+    { s:'vex',   t:'Внимание всем постам. Обнаружена аномалия в секторе 7. Кто-то лезет в наши данные.' },
+    { s:'stack', t:'Мисс Векс. Ты быстро.' },
+    { s:'vex',   t:'Стек. Я знала, что ты вернёшься. Ты пожалеешь.' }
+  ],
+  9: [
+    { s:'null',  t:'Ещё один узел — и мы в Башне. Держись, Стек. Она уже ищет твой след.' }
+  ],
+  10: [
+    { s:'null',  t:'Это Башня. Ядро ГЕЛИОС прямо по курсу. Финальный ICE активирован.' },
+    { s:'vex',   t:'Ты не пройдёшь дальше. Я запустила протокол «Ледяная Сфера».' },
+    { s:'stack', t:'Посмотрим, кто быстрее.' }
+  ],
+  12: [
+    { s:'core',  t:'...ВТОРЖЕНИЕ В ЯДРО. АКТИВИРОВАНА ЗАЩИТА. ЦЕЛОСТНОСТЬ ICE — КРИТИЧЕСКАЯ.' },
+    { s:'null',  t:'Стек, это последний. Собери код — и «чёрный ящик» станет публичным. Давай!' }
+  ]
+};
+
+/* Финальные титры после победы */
+const CREDITS = [
+  'NEON STACK',
+  '',
+  'НЕО-КАССАДРА, 2087',
+  '',
+  '«Чёрный ящик» ГЕЛИОС выложен в открытый доступ.',
+  'Городские терминалы ожили. Люди видят правду.',
+  '',
+  'Стек — на свободе.',
+  'Нуль — растворился в сети, оставив после себя лишь шёпот.',
+  'Мисс Векс — исчезла. Говорят, её видели в трущобах.',
+  '',
+  'Но ГЕЛИОС ещё дышит.',
+  'Конец первой главы.',
+  '',
+  '',
+  'СПАСИБО ЗА ИГРУ',
+  '',
+  'Нажми, чтобы вернуться в меню.'
+];
+
+/* ============================================================
+   ЧАСТИЦЫ И ФОН
+   ============================================================ */
+const Rain = {
+  drops: [],
+  init(){
+    this.drops = [];
+    for(let i=0;i<90;i++){
+      this.drops.push({
+        x: rand(0,W), y: rand(0,H),
+        speed: rand(40,140),
+        len: rand(6,22),
+        col: Math.random()<0.7 ? COL.cyan : COL.magenta,
+        a: rand(0.08,0.28),
+        ch: null
+      });
+    }
+    // дождь из символов
+    for(let i=0;i<40;i++){
+      this.drops.push({
+        x: rand(0,W), y: rand(0,H),
+        speed: rand(15,50),
+        len: rand(10,26),
+        col: COL.cyan, a: rand(0.15,0.4), ch: true
+      });
+    }
+  },
+  update(dt){
+    for(const d of this.drops){
+      d.y += d.speed * dt;
+      if(d.y > H + 30){ d.y = -30; d.x = rand(0,W); }
+    }
+  },
+  draw(c){
+    c.save();
+    for(const d of this.drops){
+      if(d.ch){
+        c.globalAlpha = d.a;
+        c.fillStyle = d.col;
+        c.font = '14px ' + FONT_MONO;
+        for(let i=0;i<d.len;i++){
+          const ch = String.fromCharCode(randInt(0x30A0, 0x30FF));
+          c.fillText(ch, d.x, d.y - i*14);
+        }
+      } else {
+        c.globalAlpha = d.a;
+        c.strokeStyle = d.col;
+        c.lineWidth = 1;
+        c.beginPath();
+        c.moveTo(d.x, d.y);
+        c.lineTo(d.x - 2, d.y + d.len);
+        c.stroke();
+      }
+    }
+    c.restore();
+  }
+};
+
+const Particles = {
+  list: [],
+  spawn(x,y,col,count,spread){
+    for(let i=0;i<(count||6);i++){
+      this.list.push({
+        x, y,
+        vx: rand(-spread||-80, spread||80),
+        vy: rand(-spread||-80, spread||80),
+        life: rand(0.3,0.9),
+        max: 0.9,
+        col: col || COL.cyan,
+        size: rand(1,3)
+      });
+    }
+  },
+  update(dt){
+    for(let i=this.list.length-1;i>=0;i--){
+      const p = this.list[i];
+      p.x += p.vx*dt; p.y += p.vy*dt;
+      p.vx *= 0.94; p.vy *= 0.94;
+      p.life -= dt;
+      if(p.life <= 0) this.list.splice(i,1);
+    }
+  },
+  draw(c){
+    c.save();
+    for(const p of this.list){
+      c.globalAlpha = clamp(p.life/p.max,0,1);
+      c.fillStyle = p.col;
+      c.fillRect(p.x, p.y, p.size, p.size);
+    }
+    c.restore();
+  }
+};
+
+/* ============================================================
+   ВВОД (мышь, hit-testing, drag&drop)
+   ============================================================ */
+const Input = {
+  mx: 0, my: 0,
+  down: false,
+  justPressed: false,
+  justReleased: false,
+  dragChip: null,
+  dragOffset: {x:0,y:0},
+  dragTrail: [],
+  hover: null,
+  hotspots: [],   // {x,y,w,h,id}
+  hoverId: null
+};
+
+function canvasCoords(e){
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * (W / r.width),
+    y: (e.clientY - r.top) * (H / r.height)
+  };
+}
+
+canvas.addEventListener('mousemove', e => {
+  const p = canvasCoords(e);
+  Input.mx = p.x; Input.my = p.y;
+  if(Input.dragChip){
+    Input.dragTrail.push({x:p.x, y:p.y, life:0.3});
+    if(Input.dragTrail.length > 18) Input.dragTrail.shift();
+  }
+});
+canvas.addEventListener('mousedown', e => {
+  if(e.button !== 0) return;
+  Sound.init();
+  const p = canvasCoords(e);
+  Input.mx = p.x; Input.my = p.y;
+  Input.down = true;
+  Input.justPressed = true;
+});
+window.addEventListener('mouseup', e => {
+  if(e.button !== 0) return;
+  Input.down = false;
+  Input.justReleased = true;
+});
+canvas.addEventListener('mouseleave', () => {
+  Input.mx = -999; Input.my = -999;
+});
+
+/* Тач-поддержка (простейшая) */
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  Sound.init();
+  const t = e.touches[0];
+  const p = canvasCoords(t);
+  Input.mx = p.x; Input.my = p.y;
+  Input.down = true; Input.justPressed = true;
+}, {passive:false});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  const t = e.touches[0];
+  const p = canvasCoords(t);
+  Input.mx = p.x; Input.my = p.y;
+  if(Input.dragChip){
+    Input.dragTrail.push({x:p.x, y:p.y, life:0.3});
+    if(Input.dragTrail.length > 18) Input.dragTrail.shift();
+  }
+}, {passive:false});
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  Input.down = false; Input.justReleased = true;
+}, {passive:false});
+
+/* ============================================================
+   АНТИЧИТ
+   ============================================================ */
+const AntiCheat = {
+  active: false,
+  warned: false,
+  init(){
+    document.addEventListener('contextmenu', e => e.preventDefault());
+    document.addEventListener('copy', e => e.preventDefault());
+    document.addEventListener('cut', e => e.preventDefault());
+    document.addEventListener('selectstart', e => e.preventDefault());
+    document.addEventListener('dragstart', e => e.preventDefault());
+
+    window.addEventListener('beforeunload', e => {
+      if(Game.scene === 'hack'){
+        e.preventDefault();
+        e.returnValue = 'Взлом в процессе! Ты уверен, что хочешь уйти?';
+        return e.returnValue;
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if(document.hidden && this.active){
+        this.triggerLose('CONNECTION LOST: тебя вычислили');
+      }
+    });
+    window.addEventListener('blur', () => {
+      if(this.active){
+        this.triggerLose('CONNECTION LOST: тебя вычислили');
+      }
+    });
+  },
+  enable(){ this.active = true; this.warned = false; },
+  disable(){ this.active = false; },
+  triggerLose(msg){
+    if(Game.scene !== 'hack') return;
+    this.active = false;
+    Game.scene = 'gameover';
+    Game.loseReason = msg;
+    Game.glitch = 1;
+    Sound.bad();
+  }
+};
+
+/* ============================================================
+   РЕНДЕР: ФОН И ЭФФЕКТЫ
+   ============================================================ */
+function drawScanlines(c){
+  c.save();
+  c.globalAlpha = 0.06;
+  c.fillStyle = '#000';
+  for(let y=0; y<H; y+=3){
+    c.fillRect(0, y, W, 1);
+  }
+  c.restore();
+}
+
+function drawVignette(c){
+  const g = c.createRadialGradient(W/2, H/2, H*0.3, W/2, H/2, H*0.9);
+  g.addColorStop(0, 'rgba(0,0,0,0)');
+  g.addColorStop(1, 'rgba(0,0,0,0.75)');
+  c.fillStyle = g;
+  c.fillRect(0,0,W,H);
+}
+
+function drawGlitchBars(c, intensity){
+  if(intensity <= 0) return;
+  c.save();
+  const n = Math.floor(6 * intensity);
+  for(let i=0;i<n;i++){
+    const y = rand(0,H);
+    const h = rand(4, 24);
+    const dx = rand(-30,30) * intensity;
+    c.globalAlpha = rand(0.1,0.35) * intensity;
+    c.fillStyle = Math.random()<0.5 ? COL.cyan : COL.magenta;
+    c.fillRect(dx, y, W, h);
+  }
+  c.restore();
+}
+
+function drawBackground(c, chapterIdx){
+  // базовый градиент
+  const g = c.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, '#07070f');
+  g.addColorStop(0.5, '#0c0c1a');
+  g.addColorStop(1, '#05050a');
+  c.fillStyle = g;
+  c.fillRect(0,0,W,H);
+
+  // дальние силуэты зданий
+  c.save();
+  c.fillStyle = '#0f0f20';
+  const seed = chapterIdx * 17 + 3;
+  for(let i=0;i<26;i++){
+    const bx = i * 52 + ((i*seed)%30);
+    const bw = 40 + ((i*7+seed)%26);
+    const bh = 80 + ((i*13+seed)%180);
+    c.fillRect(bx, H - bh - 120, bw, bh);
+    // окна
+    c.fillStyle = (i%3===0) ? 'rgba(0,229,255,0.12)' : 'rgba(255,46,151,0.10)';
+    for(let wy = H - bh - 110; wy < H - 130; wy += 18){
+      for(let wx = bx+6; wx < bx+bw-6; wx += 14){
+        if(((wx+wy+i)%5)===0) c.fillRect(wx, wy, 5, 8);
+      }
+    }
+    c.fillStyle = '#0f0f20';
+  }
+  c.restore();
+
+  // горизонт-сетка
+  c.save();
+  c.globalAlpha = 0.18;
+  c.strokeStyle = chapterIdx===0 ? COL.cyan : (chapterIdx===1 ? COL.magenta : COL.amber);
+  c.lineWidth = 1;
+  for(let i=0;i<14;i++){
+    const y = H*0.62 + i*i*1.6;
+    c.beginPath(); c.moveTo(0,y); c.lineTo(W,y); c.stroke();
+  }
+  for(let i=0;i<24;i++){
+    const x = i*60 - 20;
+    c.beginPath(); c.moveTo(W/2 + (x-W/2)*0.2, H*0.62); c.lineTo(x, H); c.stroke();
+  }
+  c.restore();
+
+  // отражение/туман
+  const fog = c.createLinearGradient(0,H*0.55,0,H);
+  fog.addColorStop(0,'rgba(0,229,255,0)');
+  fog.addColorStop(1,'rgba(0,229,255,0.05)');
+  c.fillStyle = fog;
+  c.fillRect(0,H*0.55,W,H*0.45);
+}
+
+/* ============================================================
+   РЕНДЕР: АВАТАРЫ (глитч-арт, вектор)
+   ============================================================ */
+function drawAvatar(c, who, x, y, size){
+  const sp = SPEAKERS[who] || SPEAKERS['null'];
+  const col = sp.col;
+  c.save();
+  c.translate(x, y);
+  const s = size/100;
+
+  // рамка
+  c.strokeStyle = col;
+  c.lineWidth = 2;
+  c.globalAlpha = 0.9;
+  cutRectPath(c, -size/2, -size/2, size, size, 10*s);
+  c.stroke();
+
+  // фон
+  c.globalAlpha = 0.15;
+  c.fillStyle = col;
+  cutRectPath(c, -size/2+4*s, -size/2+4*s, size-8*s, size-8*s, 8*s);
+  c.fill();
+  c.globalAlpha = 1;
+
+  // силуэт
+  c.save();
+  c.beginPath();
+  cutRectPath(c, -size/2+6*s, -size/2+6*s, size-12*s, size-12*s, 8*s);
+  c.clip();
+
+  if(who === 'stack'){
+    // капюшон
+    c.fillStyle = '#12121f';
+    c.beginPath();
+    c.moveTo(-28*s, 40*s);
+    c.quadraticCurveTo(-34*s, -20*s, 0, -38*s);
+    c.quadraticCurveTo(34*s, -20*s, 28*s, 40*s);
+    c.closePath(); c.fill();
+    // маска
+    c.fillStyle = '#1a1a2e';
+    c.beginPath();
+    c.moveTo(-20*s, 10*s);
+    c.quadraticCurveTo(0, -14*s, 20*s, 10*s);
+    c.quadraticCurveTo(16*s, 34*s, 0, 38*s);
+    c.quadraticCurveTo(-16*s, 34*s, -20*s, 10*s);
+    c.closePath(); c.fill();
+    // глаза-пиксели
+    c.fillStyle = COL.cyan;
+    c.fillRect(-12*s, 6*s, 6*s, 6*s);
+    c.fillRect(6*s, 6*s, 6*s, 6*s);
+    c.globalAlpha = 0.5;
+    c.fillRect(-11*s, 7*s, 4*s, 4*s);
+    c.fillRect(7*s, 7*s, 4*s, 4*s);
+    c.globalAlpha = 1;
+    // кабели
+    c.strokeStyle = COL.magenta;
+    c.lineWidth = 2*s;
+    c.beginPath();
+    c.moveTo(-22*s, 30*s);
+    c.quadraticCurveTo(-34*s, 44*s, -26*s, 50*s);
+    c.moveTo(22*s, 30*s);
+    c.quadraticCurveTo(34*s, 44*s, 26*s, 50*s);
+    c.stroke();
+  } else if(who === 'null'){
+    // полупрозрачная фигура
+    c.globalAlpha = 0.6;
+    c.fillStyle = COL.cyan;
+    c.beginPath();
+    c.ellipse(0, -8*s, 16*s, 20*s, 0, 0, Math.PI*2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(-20*s, 12*s);
+    c.quadraticCurveTo(0, 6*s, 20*s, 12*s);
+    c.lineTo(26*s, 44*s);
+    c.lineTo(-26*s, 44*s);
+    c.closePath(); c.fill();
+    // пиксели
+    c.fillStyle = COL.white;
+    for(let i=0;i<18;i++){
+      const px = rand(-24,24)*s, py = rand(-28,36)*s;
+      c.fillRect(px, py, 3*s, 3*s);
+    }
+    // глаза
+    c.globalAlpha = 0.9;
+    c.fillStyle = COL.white;
+    c.fillRect(-9*s, -10*s, 4*s, 4*s);
+    c.fillRect(5*s, -10*s, 4*s, 4*s);
+    c.globalAlpha = 1;
+  } else if(who === 'vex'){
+    // строгий силуэт
+    c.fillStyle = '#12121f';
+    c.beginPath();
+    c.moveTo(-22*s, 44*s);
+    c.lineTo(-26*s, 4*s);
+    c.quadraticCurveTo(-24*s, -26*s, 0, -30*s);
+    c.quadraticCurveTo(24*s, -26*s, 26*s, 4*s);
+    c.lineTo(22*s, 44*s);
+    c.closePath(); c.fill();
+    // каре
+    c.fillStyle = '#1a1a2e';
+    c.beginPath();
+    c.moveTo(-20*s, -6*s);
+    c.lineTo(-24*s, 20*s);
+    c.lineTo(-14*s, 16*s);
+    c.lineTo(14*s, 16*s);
+    c.lineTo(24*s, 20*s);
+    c.lineTo(20*s, -6*s);
+    c.quadraticCurveTo(0, -36*s, -20*s, -6*s);
+    c.closePath(); c.fill();
+    // лицо
+    c.fillStyle = '#2a2a3e';
+    c.beginPath();
+    c.ellipse(0, 6*s, 10*s, 12*s, 0, 0, Math.PI*2);
+    c.fill();
+    // кибер-глаз
+    c.fillStyle = COL.red;
+    c.fillRect(4*s, 2*s, 6*s, 3*s);
+    c.fillStyle = COL.white;
+    c.fillRect(5*s, 2*s, 2*s, 2*s);
+    // воротник
+    c.strokeStyle = COL.magenta;
+    c.lineWidth = 2*s;
+    c.beginPath();
+    c.moveTo(-14*s, 22*s);
+    c.lineTo(0, 30*s);
+    c.lineTo(14*s, 22*s);
+    c.stroke();
+  } else if(who === 'old'){
+    c.fillStyle = '#171722';
+    c.beginPath();
+    c.moveTo(-24*s, 44*s);
+    c.quadraticCurveTo(-28*s, 0, 0, -12*s);
+    c.quadraticCurveTo(28*s, 0, 24*s, 44*s);
+    c.closePath(); c.fill();
+    // лицо
+    c.fillStyle = '#3a2f28';
+    c.beginPath();
+    c.ellipse(0, -2*s, 12*s, 14*s, 0, 0, Math.PI*2);
+    c.fill();
+    // борода/морщины
+    c.strokeStyle = '#555';
+    c.lineWidth = 1*s;
+    c.beginPath();
+    c.moveTo(-6*s, 6*s); c.lineTo(6*s, 6*s);
+    c.stroke();
+    // имплант
+    c.fillStyle = COL.amber;
+    c.fillRect(-12*s, -8*s, 5*s, 4*s);
+    c.globalAlpha = 0.5;
+    c.fillRect(-12*s, -8*s, 2*s, 2*s);
+    c.globalAlpha = 1;
+  } else if(who === 'core'){
+    // вращающаяся сфера
+    const t = Game.time;
+    c.globalAlpha = 0.25;
+    c.fillStyle = COL.cyan;
+    c.beginPath();
+    c.arc(0, 0, 36*s, 0, Math.PI*2);
+    c.fill();
+    c.globalAlpha = 1;
+    c.strokeStyle = COL.cyan;
+    c.lineWidth = 1.5*s;
+    for(let i=0;i<4;i++){
+      c.beginPath();
+      c.ellipse(0, 0, 36*s, 14*s, t*0.7 + i*Math.PI/4, 0, Math.PI*2);
+      c.stroke();
+    }
+    c.strokeStyle = COL.magenta;
+    c.beginPath();
+    c.arc(0,0, 36*s, 0, Math.PI*2);
+    c.stroke();
+    c.fillStyle = COL.white;
+    c.globalAlpha = 0.8;
+    c.beginPath();
+    c.arc(0,0, 8*s, 0, Math.PI*2);
+    c.fill();
+    c.globalAlpha = 1;
+  }
+
+  // глитч-линии
+  if(Math.random() < 0.25 || Game.glitch > 0.2){
+    c.globalAlpha = 0.4;
+    c.fillStyle = Math.random()<0.5 ? COL.cyan : COL.magenta;
+    for(let i=0;i<3;i++){
+      const gy = rand(-size/2, size/2);
+      c.fillRect(-size/2+6*s, gy, size-12*s, rand(1,3));
+    }
+  }
+
+  c.restore(); // clip
+  c.restore();
+}
+
+/* ============================================================
+   РЕНДЕР: HUD
+   ============================================================ */
+function drawHUD(c){
+  c.save();
+  c.font = 'bold 14px ' + FONT_MONO;
+  c.textBaseline = 'middle';
+
+  // Левый верх: глава
+  const ch = CHAPTERS[Game.chapter];
+  c.fillStyle = 'rgba(10,10,18,0.85)';
+  roundRect(c, 20, 16, 280, 40, 4);
+  c.fill();
+  c.strokeStyle = ch.col;
+  c.lineWidth = 1.5;
+  c.globalAlpha = 0.7;
+  roundRect(c, 20, 16, 280, 40, 4);
+  c.stroke();
+  c.globalAlpha = 1;
+  c.fillStyle = ch.col;
+  c.fillText(ch.name, 34, 37);
+
+  // Правый верх: ACCESS
+  c.fillStyle = 'rgba(10,10,18,0.85)';
+  roundRect(c, W-260, 16, 240, 40, 4);
+  c.fill();
+  c.strokeStyle = COL.amber;
+  c.lineWidth = 1.5;
+  c.globalAlpha = 0.7;
+  roundRect(c, W-260, 16, 240, 40, 4);
+  c.stroke();
+  c.globalAlpha = 1;
+  c.fillStyle = COL.amber;
+  c.font = 'bold 13px ' + FONT_MONO;
+  c.fillText('ACCESS', W-246, 37);
+  c.fillStyle = COL.white;
+  c.font = 'bold 20px ' + FONT_MONO;
+  c.fillText(String(Game.access).padStart(4,'0'), W-140, 37);
+
+  // Центр верх: ICE
+  const iceW = 320, iceX = W/2 - iceW/2, iceY = 22;
+  c.fillStyle = 'rgba(10,10,18,0.85)';
+  roundRect(c, iceX-16, iceY-12, iceW+32, 38, 4);
+  c.fill();
+  c.strokeStyle = COL.cyan;
+  c.lineWidth = 1.5;
+  c.globalAlpha = 0.5;
+  roundRect(c, iceX-16, iceY-12, iceW+32, 38, 4);
+  c.stroke();
+  c.globalAlpha = 1;
+
+  c.font = 'bold 11px ' + FONT_MONO;
+  c.fillStyle = COL.cyan;
+  c.fillText('ICE INTEGRITY', iceX, iceY + 2);
+
+  const segW = (iceW - 8) / Game.maxIce;
+  for(let i=0;i<Game.maxIce;i++){
+    const sx = iceX + i*(segW+4);
+    const active = i < Game.ice;
+    c.fillStyle = active ? COL.cyan : 'rgba(255,59,92,0.25)';
+    if(active){
+      c.shadowColor = COL.cyan;
+      c.shadowBlur = 10;
+    }
+    roundRect(c, sx, iceY+8, segW, 10, 2);
+    c.fill();
+    c.shadowBlur = 0;
+  }
+
+  // Бегущая строка сканирования
+  const scanT = (Game.time * 60) % (W + 400);
+  c.save();
+  c.globalAlpha = 0.35;
+  c.fillStyle = COL.cyan;
+  c.font = '11px ' + FONT_MONO;
+  const scanText = 'SCANNING NODE · ПЕРЕХВАТ ТРАФИКА · ОБХОД ICE · ';
+  c.fillText(scanText.repeat(6), W - scanT, H - 22);
+  c.restore();
+
+  c.restore();
+}
+
+/* ============================================================
+   РЕНДЕР: ЗАСТАВКА
+   ============================================================ */
+function drawSplash(c){
+  // фон
+  drawBackground(c, 0);
+  Rain.draw(c);
+  drawVignette(c);
+  drawScanlines(c);
+
+  // название с глитчем
+  c.save();
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+
+  const titleY = 240;
+  c.font = 'bold 96px ' + FONT_MONO;
+
+  // тени
+  c.fillStyle = COL.magenta;
+  c.globalAlpha = 0.8;
+  c.fillText('NEON STACK', W/2 + 3, titleY + 3);
+  c.fillStyle = COL.cyan;
+  c.globalAlpha = 0.8;
+  c.fillText('NEON STACK', W/2 - 3, titleY - 3);
+  c.globalAlpha = 1;
+  c.fillStyle = COL.white;
+  c.fillText('NEON STACK', W/2, titleY);
+
+  // подзаголовок
+  c.font = '20px ' + FONT_MONO;
+  c.fillStyle = COL.cyan;
+  c.fillText('КИБЕРПАНК-ВЗЛОМ · NODE.JS', W/2, titleY + 70);
+
+  // описание
+  c.font = '15px ' + FONT_MONO;
+  c.fillStyle = COL.text;
+  c.globalAlpha = 0.85;
+  c.fillText('НЕО-КАССАДРА, 2087. ГЕЛИОС держит сети города.', W/2, titleY + 140);
+  c.fillText('Ты — Стек. Твой информатор — Нуль.', W/2, titleY + 165);
+  c.fillText('Взломай сеть и вытащи «чёрный ящик».', W/2, titleY + 190);
+  c.globalAlpha = 1;
+
+  // кнопка INITIALIZE
+  const btnW = 300, btnH = 64;
+  const bx = W/2 - btnW/2, by = titleY + 260;
+  const hover = pointInRect(Input.mx, Input.my, {x:bx,y:by,w:btnW,h:btnH});
+
+  c.fillStyle = hover ? 'rgba(0,229,255,0.18)' : 'rgba(0,229,255,0.08)';
+  cutRectPath(c, bx, by, btnW, btnH, 14);
+  c.fill();
+  c.strokeStyle = COL.cyan;
+  c.lineWidth = hover ? 3 : 2;
+  if(hover){ c.shadowColor = COL.cyan; c.shadowBlur = 20; }
+  cutRectPath(c, bx, by, btnW, btnH, 14);
+  c.stroke();
+  c.shadowBlur = 0;
+
+  c.font = 'bold 24px ' + FONT_MONO;
+  c.fillStyle = COL.white;
+  c.fillText('INITIALIZE', W/2, by + btnH/2 + 1);
+
+  // подсказка про античит
+  c.font = '12px ' + FONT_MONO;
+  c.fillStyle = COL.dim;
+  c.fillText('Внимание: переключение вкладки во время взлома = поражение', W/2, H - 60);
+
+  // регистрация хотспота
+  Input.hotspots.push({x:bx, y:by, w:btnW, h:btnH, id:'start'});
+  c.restore();
+}
+
+/* ============================================================
+   РЕНДЕР: ДИАЛОГ
+   ============================================================ */
+function drawDialogScene(c){
+  drawBackground(c, Game.chapter);
+  Rain.draw(c);
+  drawVignette(c);
+  drawScanlines(c);
+  drawHUD(c);
+
+  const d = Game.dialogCurrent;
+  if(!d) return;
+  const sp = SPEAKERS[d.s] || SPEAKERS['null'];
+
+  // панель терминала внизу
+  const px = 60, py = H - 260, pw = W - 120, ph = 190;
+  c.save();
+  c.fillStyle = 'rgba(6,8,16,0.92)';
+  roundRect(c, px, py, pw, ph, 6);
+  c.fill();
+  c.strokeStyle = sp.col;
+  c.lineWidth = 2;
+  c.globalAlpha = 0.8;
+  roundRect(c, px, py, pw, ph, 6);
+  c.stroke();
+  c.globalAlpha = 1;
+
+  // уголки
+  c.strokeStyle = sp.col;
+  c.lineWidth = 2;
+  const cl = 16;
+  c.beginPath();
+  c.moveTo(px, py+cl); c.lineTo(px, py); c.lineTo(px+cl, py);
+  c.moveTo(px+pw-cl, py); c.lineTo(px+pw, py); c.lineTo(px+pw, py+cl);
+  c.moveTo(px, py+ph-cl); c.lineTo(px, py+ph); c.lineTo(px+cl, py+ph);
+  c.moveTo(px+pw-cl, py+ph); c.lineTo(px+pw, py+ph); c.lineTo(px+pw, py+ph-cl);
+  c.stroke();
+
+  // аватар
+  drawAvatar(c, d.s, px + 110, py + 95, 140);
+
+  // имя
+  c.font = 'bold 16px ' + FONT_MONO;
+  c.fillStyle = sp.col;
+  c.fillText(sp.name, px + 210, py + 42);
+
+  // линия
+  c.strokeStyle = sp.col;
+  c.globalAlpha = 0.4;
+  c.beginPath();
+  c.moveTo(px + 210, py + 52);
+  c.lineTo(px + pw - 30, py + 52);
+  c.stroke();
+  c.globalAlpha = 1;
+
+  // текст с печатью
+  c.font = '19px ' + FONT_MONO;
+  c.fillStyle = COL.text;
+  c.textBaseline = 'top';
+  const visible = d.t.slice(0, Game.dialogCharIndex);
+  wrapText(c, visible, px + 210, py + 70, pw - 260, 28);
+
+  // курсор-приглашение
+  if(Game.dialogCharIndex >= d.t.length){
+    const blink = Math.floor(Game.time * 2.5) % 2 === 0;
+    c.fillStyle = blink ? sp.col : 'transparent';
+    c.font = '14px ' + FONT_MONO;
+    c.textAlign = 'right';
+    c.fillText('[ НАЖМИ, ЧТОБЫ ПРОДОЛЖИТЬ ]', px + pw - 30, py + ph - 30);
+    c.textAlign = 'left';
+  }
+  c.restore();
+}
+
+function wrapText(c, text, x, y, maxW, lineH){
+  const words = text.split(' ');
+  let line = '';
+  let yy = y;
+  for(let i=0;i<words.length;i++){
+    const test = line + words[i] + ' ';
+    if(c.measureText(test).width > maxW && line !== ''){
+      c.fillText(line, x, yy);
+      line = words[i] + ' ';
+      yy += lineH;
+    } else {
+      line = test;
+    }
+  }
+  c.fillText(line, x, yy);
+  return yy + lineH;
+}
+
+/* ============================================================
+   РЕНДЕР: ЗАДАЧА (ВЗЛОМ)
+   ============================================================ */
+function getTaskLayout(task){
+  // возвращает координаты элементов для hit-testing
+  const L = { chips: [], slots: [], options: [] };
+  if(task.type === 'choice'){
+    const n = task.options.length;
+    const cardW = 520, cardH = 64, gap = 20;
+    const totalH = n*cardH + (n-1)*gap;
+    const startY = 250;
+    for(let i=0;i<n;i++){
+      L.options.push({
+        x: W/2 - cardW/2, y: startY + i*(cardH+gap),
+        w: cardW, h: cardH, idx: i
+      });
+    }
+  } else if(task.type === 'drag'){
+    // Слоты в верхней части
+    const slotW = 160, slotH = 56, gap = 14;
+    const totalW = task.slots.length*slotW + (task.slots.length-1)*gap;
+    let sx = W/2 - totalW/2;
+    const sy = 300;
+    for(let i=0;i<task.slots.length;i++){
+      L.slots.push({ x: sx, y: sy, w: slotW, h: slotH, idx: i });
+      sx += slotW + gap;
+    }
+    // Чипы внизу
+    const chipW = 170, chipH = 48, cgap = 14;
+    const cols = Math.min(3, task.chips.length);
+    const rows = Math.ceil(task.chips.length / cols);
+    const totalChipW = cols*chipW + (cols-1)*cgap;
+    let cx0 = W/2 - totalChipW/2;
+    const cy0 = 470;
+    for(let i=0;i<task.chips.length;i++){
+      const r = Math.floor(i/cols);
+      const cc = i%cols;
+      L.chips.push({
+        x: cx0 + cc*(chipW+cgap),
+        y: cy0 + r*(chipH+14),
+        w: chipW, h: chipH, idx: i,
+        label: task.chips[i]
+      });
+    }
+  }
+  return L;
+}
+
+function drawHackScene(c){
+  const task = Game.activeTask;
+  if(!task) return;
+
+  drawBackground(c, Game.chapter);
+  Rain.draw(c);
+  drawVignette(c);
+  drawScanlines(c);
+  drawHUD(c);
+
+  // Верхняя панель узла
+  c.save();
+  c.textAlign = 'center';
+  c.font = 'bold 13px ' + FONT_MONO;
+  c.fillStyle = COL.amber;
+  c.fillText('// ' + task.node + ' //', W/2, 90);
+  c.fillStyle = COL.dim;
+  c.fillText('ТЕМА: ' + task.topic.toUpperCase(), W/2, 112);
+
+  // вопрос
+  c.font = 'bold 20px ' + FONT_MONO;
+  c.fillStyle = COL.white;
+  c.fillText(task.question, W/2, 160);
+
+  // подсказка
+  c.font = '13px ' + FONT_MONO;
+  c.fillStyle = COL.cyan;
+  c.globalAlpha = 0.7;
+  c.fillText('ПОДСКАЗКА: ' + task.hint, W/2, 192);
+  c.globalAlpha = 1;
+  c.restore();
+
+  const L = getTaskLayout(task);
+
+  if(task.type === 'choice'){
+    for(let i=0;i<L.options.length;i++){
+      const o = L.options[i];
+      const hover = pointInRect(Input.mx, Input.my, o);
+      const opt = task.options[o.idx];
+
+      c.save();
+      c.fillStyle = hover ? 'rgba(0,229,255,0.14)' : 'rgba(12,14,26,0.92)';
+      cutRectPath(c, o.x, o.y, o.w, o.h, 12);
+      c.fill();
+      c.strokeStyle = hover ? COL.cyan : COL.dim;
+      c.lineWidth = hover ? 2.5 : 1.5;
+      if(hover){ c.shadowColor = COL.cyan; c.shadowBlur = 14; }
+      cutRectPath(c, o.x, o.y, o.w, o.h, 12);
+      c.stroke();
+      c.shadowBlur = 0;
+
+      // индекс
+      c.fillStyle = hover ? COL.cyan : COL.dim;
+      c.font = 'bold 16px ' + FONT_MONO;
+      c.textBaseline = 'middle';
+      c.fillText('[' + (i+1) + ']', o.x + 20, o.y + o.h/2);
+
+      // текст
+      c.fillStyle = hover ? COL.white : COL.text;
+      c.font = '16px ' + FONT_MONO;
+      c.fillText(opt.t, o.x + 64, o.y + o.h/2 + 1);
+      c.restore();
+
+      Input.hotspots.push({...o, id:'option_'+i});
+    }
+  } else if(task.type === 'drag'){
+    // Слоты
+    for(let i=0;i<L.slots.length;i++){
+      const s = L.slots[i];
+      const filled = Game.dragState.slots[i] !== null && Game.dragState.slots[i] !== undefined;
+      c.save();
+      c.fillStyle = filled ? 'rgba(0,229,255,0.15)' : 'rgba(8,10,20,0.8)';
+      cutRectPath(c, s.x, s.y, s.w, s.h, 10);
+      c.fill();
+      c.strokeStyle = filled ? COL.cyan : COL.dim;
+      c.lineWidth = 2;
+      c.setLineDash(filled ? [] : [6,5]);
+      cutRectPath(c, s.x, s.y, s.w, s.h, 10);
+      c.stroke();
+      c.setLineDash([]);
+
+      // подпись слота
+      c.fillStyle = COL.dim;
+      c.font = '12px ' + FONT_MONO;
+      c.textBaseline = 'top';
+      c.fillText(task.slots[i], s.x + 10, s.y - 20);
+
+      if(filled){
+        const chip = task.chips[Game.dragState.slots[i]];
+        c.fillStyle = COL.white;
+        c.font = 'bold 13px ' + FONT_MONO;
+        c.textBaseline = 'middle';
+        c.textAlign = 'center';
+        fitText(c, chip, s.x + s.w/2, s.y + s.h/2, s.w - 16);
+        c.textAlign = 'left';
+      } else {
+        c.fillStyle = COL.dim;
+        c.font = '16px ' + FONT_MONO;
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText('$>', s.x + s.w/2, s.y + s.h/2);
+        c.textAlign = 'left';
+      }
+      c.restore();
+
+      Input.hotspots.push({...s, id:'slot_'+i});
+    }
+
+    // Чипы
+    for(let i=0;i<L.chips.length;i++){
+      const ch = L.chips[i];
+      const used = Game.dragState.slots.some(v => v === ch.idx);
+      const isDragging = Input.dragChip && Input.dragChip.idx === ch.idx;
+      const hover = pointInRect(Input.mx, Input.my, ch) && !isDragging && !used;
+
+      let dx = ch.x, dy = ch.y;
+      if(isDragging){ dx = Input.mx - Input.dragChip.w/2; dy = Input.my - Input.dragChip.h/2; }
+
+      c.save();
+      if(used) c.globalAlpha = 0.25;
+
+      c.fillStyle = isDragging ? 'rgba(0,229,255,0.22)' : (hover ? 'rgba(255,46,151,0.18)' : 'rgba(16,18,32,0.95)');
+      cutRectPath(c, dx, dy, ch.w, ch.h, 10);
+      c.fill();
+
+      c.strokeStyle = isDragging ? COL.cyan : (hover ? COL.magenta : COL.cyan);
+      c.lineWidth = hover || isDragging ? 2.5 : 1.5;
+      if(hover || isDragging){ c.shadowColor = COL.cyan; c.shadowBlur = 16; }
+      cutRectPath(c, dx, dy, ch.w, ch.h, 10);
+      c.stroke();
+      c.shadowBlur = 0;
+
+      c.fillStyle = COL.white;
+      c.font = 'bold 13px ' + FONT_MONO;
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      fitText(c, ch.label, dx + ch.w/2, dy + ch.h/2, ch.w - 16);
+      c.textAlign = 'left';
+      c.restore();
+
+      if(!isDragging){
+        Input.hotspots.push({...ch, id:'chip_'+i});
+      }
+    }
+
+    // Шлейф
+    if(Input.dragChip){
+      c.save();
+      for(let i=0;i<Input.dragTrail.length;i++){
+        const t = Input.dragTrail[i];
+        c.globalAlpha = (i/Input.dragTrail.length) * 0.5;
+        c.fillStyle = COL.cyan;
+        c.fillRect(t.x-2, t.y-2, 4, 4);
+      }
+      c.restore();
+    }
+
+    // Кнопка ПРОВЕРИТЬ
+    const allFilled = Game.dragState.slots.every(v => v !== null && v !== undefined);
+    const btnW = 220, btnH = 50;
+    const bx = W/2 - btnW/2, by = H - 110;
+    const hover = pointInRect(Input.mx, Input.my, {x:bx,y:by,w:btnW,h:btnH}) && allFilled;
+    c.save();
+    c.fillStyle = allFilled ? (hover ? 'rgba(57,255,136,0.25)' : 'rgba(57,255,136,0.12)') : 'rgba(40,40,60,0.6)';
+    cutRectPath(c, bx, by, btnW, btnH, 10);
+    c.fill();
+    c.strokeStyle = allFilled ? COL.green : COL.dim;
+    c.lineWidth = 2;
+    if(allFilled && hover){ c.shadowColor = COL.green; c.shadowBlur = 18; }
+    cutRectPath(c, bx, by, btnW, btnH, 10);
+    c.stroke();
+    c.shadowBlur = 0;
+    c.fillStyle = allFilled ? COL.white : COL.dim;
+    c.font = 'bold 18px ' + FONT_MONO;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText('ВЫПОЛНИТЬ', bx + btnW/2, by + btnH/2 + 1);
+    c.textAlign = 'left';
+    c.restore();
+    if(allFilled) Input.hotspots.push({x:bx, y:by, w:btnW, h:btnH, id:'submit'});
+  }
+
+  // Индикатор прогресса
+  c.save();
+  c.textAlign = 'right';
+  c.font = '12px ' + FONT_MONO;
+  c.fillStyle = COL.dim;
+  c.fillText('ВЗЛОМ ' + (Game.taskIndex+1) + ' / ' + TASKS.length, W - 30, H - 30);
+  c.restore();
+}
+
+function fitText(c, text, cx, cy, maxW){
+  let size = 13;
+  c.font = 'bold ' + size + 'px ' + FONT_MONO;
+  while(c.measureText(text).width > maxW && size > 9){
+    size--;
+    c.font = 'bold ' + size + 'px ' + FONT_MONO;
+  }
+  c.fillText(text, cx, cy);
+}
+
+/* ============================================================
+   РЕНДЕР: РЕЗУЛЬТАТ
+   ============================================================ */
+function drawResultOverlay(c){
+  c.save();
+  c.fillStyle = 'rgba(0,0,0,0.72)';
+  c.fillRect(0,0,W,H);
+
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+
+  const ok = Game.resultCorrect;
+  const col = ok ? COL.green : COL.red;
+
+  c.font = 'bold 64px ' + FONT_MONO;
+  c.fillStyle = col;
+  c.shadowColor = col;
+  c.shadowBlur = 30;
+  c.fillText(ok ? 'УСПЕХ' : 'ОШИБКА', W/2, H/2 - 60);
+  c.shadowBlur = 0;
+
+  c.font = '20px ' + FONT_MONO;
+  c.fillStyle = COL.white;
+  c.fillText(Game.resultText, W/2, H/2 + 20);
+
+  if(ok){
+    c.fillStyle = COL.amber;
+    c.font = 'bold 18px ' + FONT_MONO;
+    c.fillText('+' + Game.activeTask.reward + ' ACCESS', W/2, H/2 + 70);
+  }
+
+  c.fillStyle = COL.text;
+  c.font = '14px ' + FONT_MONO;
+  c.fillText('нажми, чтобы продолжить', W/2, H/2 + 130);
+  c.restore();
+}
+
+/* ============================================================
+   РЕНДЕР: ПОРАЖЕНИЕ / ПОБЕДА / ТИТРЫ
+   ============================================================ */
+function drawGameOver(c){
+  drawBackground(c, 2);
+  Rain.draw(c);
+  drawVignette(c);
+  drawScanlines(c);
+
+  c.save();
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+
+  c.font = 'bold 70px ' + FONT_MONO;
+  c.fillStyle = COL.red;
+  c.shadowColor = COL.red;
+  c.shadowBlur = 30;
+  c.fillText('CONNECTION LOST', W/2, H/2 - 80);
+  c.shadowBlur = 0;
+
+  c.font = '24px ' + FONT_MONO;
+  c.fillStyle = COL.white;
+  c.fillText(Game.loseReason || 'Тебя вычислили', W/2, H/2);
+
+  c.font = '16px ' + FONT_MONO;
+  c.fillStyle = COL.text;
+  c.fillText('ICE-целостность нарушена. Система обнаружения активирована.', W/2, H/2 + 55);
+
+  const btnW = 280, btnH = 56;
+  const bx = W/2 - btnW/2, by = H/2 + 130;
+  const hover = pointInRect(Input.mx, Input.my, {x:bx,y:by,w:btnW,h:btnH});
+  c.fillStyle = hover ? 'rgba(255,59,92,0.22)' : 'rgba(255,59,92,0.1)';
+  cutRectPath(c, bx, by, btnW, btnH, 12);
+  c.fill();
+  c.strokeStyle = COL.red;
+  c.lineWidth = hover ? 2.5 : 1.5;
+  cutRectPath(c, bx, by, btnW, btnH, 12);
+  c.stroke();
+  c.fillStyle = COL.white;
+  c.font = 'bold 20px ' + FONT_MONO;
+  c.fillText('ПЕРЕЗАГРУЗИТЬ', W/2, by + btnH/2 + 1);
+  c.restore();
+
+  Input.hotspots.push({x:bx, y:by, w:btnW, h:btnH, id:'restart'});
+}
+
+function drawWinScreen(c){
+  drawBackground(c, 2);
+  Rain.draw(c);
+  drawVignette(c);
+  drawScanlines(c);
+
+  c.save();
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+
+  c.font = 'bold 64px ' + FONT_MONO;
+  c.fillStyle = COL.green;
+  c.shadowColor = COL.green;
+  c.shadowBlur = 30;
+  c.fillText('ДОСТУП ПОЛУЧЕН', W/2, H/2 - 80);
+  c.shadowBlur = 0;
+
+  c.font = '22px ' + FONT_MONO;
+  c.fillStyle = COL.white;
+  c.fillText('«Чёрный ящик» ГЕЛИОС выложен в открытый доступ.', W/2, H/2);
+  c.fillText('Сеть города свободна.', W/2, H/2 + 40);
+
+  c.font = 'bold 22px ' + FONT_MONO;
+  c.fillStyle = COL.amber;
+  c.fillText('ИТОГОВЫЙ ACCESS: ' + Game.access, W/2, H/2 + 110);
+
+  c.font = '15px ' + FONT_MONO;
+  c.fillStyle = COL.text;
+  c.fillText('нажми, чтобы увидеть титры', W/2, H/2 + 180);
+  c.restore();
+}
+
+function drawCredits(c){
+  c.fillStyle = '#05050a';
+  c.fillRect(0,0,W,H);
+  drawScanlines(c);
+
+  c.save();
+  c.textAlign = 'center';
+  c.font = 'bold 20px ' + FONT_MONO;
+
+  let y = H - Game.creditsY;
+  for(let i=0;i<CREDITS.length;i++){
+    const line = CREDITS[i];
+    if(line === 'NEON STACK'){
+      c.font = 'bold 48px ' + FONT_MONO;
+      c.fillStyle = COL.cyan;
+      c.shadowColor = COL.cyan;
+      c.shadowBlur = 20;
+    } else if(line === 'СПАСИБО ЗА ИГРУ'){
+      c.font = 'bold 28px ' + FONT_MONO;
+      c.fillStyle = COL.magenta;
+      c.shadowColor = COL.magenta;
+      c.shadowBlur = 16;
+    } else {
+      c.font = '18px ' + FONT_MONO;
+      c.fillStyle = COL.text;
+      c.shadowBlur = 0;
+    }
+    c.fillText(line, W/2, y + i*36);
+  }
+  c.restore();
+}
+
+/* ============================================================
+   ДВИЖОК ЗАДАЧ
+   ============================================================ */
+const TaskEngine = {
+  dragState: { slots: [] },
+  startTask(idx){
+    Game.taskIndex = idx;
+    const task = TASKS[idx];
+    Game.activeTask = task;
+    Game.chapter = task.chapter;
+
+    if(task.type === 'drag'){
+      this.dragState.slots = new Array(task.slots.length).fill(null);
+    }
+    Game.scene = 'hack';
+    AntiCheat.enable();
+    Game.glitch = 0.3;
+  },
+  submitChoice(optIdx){
+    const task = Game.activeTask;
+    const opt = task.options[optIdx];
+    this.resolve(!!opt.ok);
+  },
+  submitDrag(){
+    const task = Game.activeTask;
+    const filled = this.dragState.slots.map(i => i === null ? null : task.chips[i]);
+    // Сравниваем по значениям, но в порядке слотов
+    let ok = true;
+    if(filled.length !== task.answer.length) ok = false;
+    for(let i=0;i<task.answer.length;i++){
+      if(filled[i] !== task.answer[i]){ ok = false; break; }
+    }
+    this.resolve(ok);
+  },
+  resolve(correct){
+    AntiCheat.disable();
+    const task = Game.activeTask;
+    Game.resultCorrect = correct;
+    if(correct){
+      Game.access += task.reward;
+      Game.resultText = 'Фрагмент ключа получен. Продолжаем.';
+      Sound.good();
+      Particles.spawn(W/2, H/2, COL.green, 24, 160);
+    } else {
+      Game.ice--;
+      Game.resultText = 'ICE повреждён. Осталось сегментов: ' + Math.max(0,Game.ice);
+      Sound.bad();
+      Particles.spawn(W/2, H/2, COL.red, 24, 160);
+      Game.glitch = 0.9;
+      Game.screenShake = 12;
+    }
+    Game.scene = 'result';
+    Game.resultTimer = 0;
+  },
+  next(){
+    if(Game.ice <= 0){
+      Game.scene = 'gameover';
+      Game.loseReason = 'ICE-целостность нарушена. Тебя вычислили.';
+      return;
+    }
+    const nextIdx = Game.taskIndex + 1;
+    if(nextIdx >= TASKS.length){
+      Game.scene = 'win';
+      Game.winTimer = 0;
+      return;
+    }
+    // Сюжетная вставка?
+    const story = STORY[nextIdx];
+    if(story && story.length){
+      NarrativeEngine.startDialog(story, () => {
+        TaskEngine.startTask(nextIdx);
+      });
+    } else {
+      TaskEngine.startTask(nextIdx);
+    }
+  }
+};
+
+/* ============================================================
+   ДВИЖОК СЮЖЕТА
+   ============================================================ */
+const NarrativeEngine = {
+  startDialog(lines, onDone){
+    Game.dialogQueue = lines.slice();
+    Game.dialogOnDone = onDone;
+    this.nextDialog();
+  },
+  nextDialog(){
+    if(Game.dialogQueue.length === 0){
+      const cb = Game.dialogOnDone;
+      Game.dialogOnDone = null;
+      Game.dialogCurrent = null;
+      if(cb) cb();
+      return;
+    }
+    Game.dialogCurrent = Game.dialogQueue.shift();
+    Game.dialogCharIndex = 0;
+    Game.dialogTimer = 0;
+    Game.scene = 'dialog';
+  },
+  advanceDialog(){
+    const d = Game.dialogCurrent;
+    if(!d) return;
+    if(Game.dialogCharIndex < d.t.length){
+      // мгновенно допечатать
+      Game.dialogCharIndex = d.t.length;
+    } else {
+      Sound.click();
+      this.nextDialog();
+    }
+  }
+};
+
+/* ============================================================
+   СБРОС ИГРЫ
+   ============================================================ */
+function resetGame(){
+  Game.ice = Game.maxIce;
+  Game.access = 0;
+  Game.chapter = 0;
+  Game.taskIndex = 0;
+  Game.failed = false;
+  Game.loseReason = '';
+  Game.activeTask = null;
+  Game.glitch = 0;
+  Game.screenShake = 0;
+  Game.dialogQueue = [];
+  Game.dialogCurrent = null;
+  Game.dialogOnDone = null;
+  Game.creditsY = 0;
+  AntiCheat.disable();
+  Input.dragChip = null;
+  Input.dragTrail = [];
+}
+
+/* ============================================================
+   ОБНОВЛЕНИЕ И РЕНДЕР КАЖДЫЙ КАДР
+   ============================================================ */
+let lastTime = performance.now();
+
+function update(dt){
+  Game.time += dt;
+  Rain.update(dt);
+  Particles.update(dt);
+
+  // шлейф
+  for(let i=Input.dragTrail.length-1;i>=0;i--){
+    Input.dragTrail[i].life -= dt;
+    if(Input.dragTrail[i].life <= 0) Input.dragTrail.splice(i,1);
+  }
+
+  // глитч затухает
+  if(Game.glitch > 0) Game.glitch = Math.max(0, Game.glitch - dt*0.6);
+  if(Game.screenShake > 0) Game.screenShake = Math.max(0, Game.screenShake - dt*40);
+
+  // печать в диалоге
+  if(Game.scene === 'dialog' && Game.dialogCurrent){
+    const d = Game.dialogCurrent;
+    if(Game.dialogCharIndex < d.t.length){
+      Game.dialogTimer += dt;
+      const chars = Math.floor(Game.dialogTimer * 45);
+      if(chars > 0){
+        Game.dialogCharIndex = Math.min(d.t.length, Game.dialogCharIndex + chars);
+        Game.dialogTimer = 0;
+      }
+    }
+  }
+
+  // результат: автопереход через 1.6 сек или по клику
+  if(Game.scene === 'result'){
+    Game.resultTimer += dt;
+    if(Game.resultTimer > 1.8){
+      TaskEngine.next();
+    }
+  }
+
+  // победа: ждём клика
+  if(Game.scene === 'win'){
+    Game.winTimer += dt;
+  }
+
+  // титры
+  if(Game.scene === 'credits'){
+    Game.creditsY += dt * 45;
+    const totalH = CREDITS.length * 36 + H;
+    if(Game.creditsY > totalH){
+      Game.scene = 'splash';
+      resetGame();
+    }
+  }
+
+  // обновление хотспота под курсором
+  Input.hoverId = null;
+  for(const h of Input.hotspots){
+    if(pointInRect(Input.mx, Input.my, h)){
+      Input.hoverId = h.id;
+      break;
+    }
+  }
+}
+
+function render(){
+  // сброс хотспотов
+  Input.hotspots.length = 0;
+
+  ctx.save();
+  // тряска экрана
+  if(Game.screenShake > 0){
+    ctx.translate(rand(-Game.screenShake, Game.screenShake), rand(-Game.screenShake, Game.screenShake));
+  }
+
+  switch(Game.scene){
+    case 'splash':   drawSplash(ctx); break;
+    case 'dialog':   drawDialogScene(ctx); break;
+    case 'hack':     drawHackScene(ctx); break;
+    case 'result':
+      drawHackScene(ctx);
+      drawResultOverlay(ctx);
+      break;
+    case 'gameover': drawGameOver(ctx); break;
+    case 'win':      drawWinScreen(ctx); break;
+    case 'credits':  drawCredits(ctx); break;
+  }
+
+  // глитч-полосы поверх всего
+  drawGlitchBars(ctx, Game.glitch);
+
+  ctx.restore();
+
+  // кастомный курсор
+  drawCursor(ctx);
+}
+
+function drawCursor(c){
+  const x = Input.mx, y = Input.my;
+  if(x < 0 || y < 0) return;
+
+  const clickable = Input.hoverId !== null || Input.dragChip !== null;
+
+  c.save();
+  c.translate(x, y);
+
+  if(clickable){
+    // неоновая рука-перчатка (упрощённо — прицел)
+    c.strokeStyle = COL.cyan;
+    c.lineWidth = 2;
+    c.shadowColor = COL.cyan;
+    c.shadowBlur = 12;
+    c.beginPath();
+    c.arc(0, 0, 12, 0, Math.PI*2);
+    c.stroke();
+    c.beginPath();
+    c.moveTo(-18, 0); c.lineTo(-6, 0);
+    c.moveTo(18, 0);  c.lineTo(6, 0);
+    c.moveTo(0, -18); c.lineTo(0, -6);
+    c.moveTo(0, 18);  c.lineTo(0, 6);
+    c.stroke();
+    c.fillStyle = COL.cyan;
+    c.fillRect(-2, -2, 4, 4);
+  } else {
+    // крестик
+    c.strokeStyle = COL.magenta;
+    c.lineWidth = 1.5;
+    c.shadowColor = COL.magenta;
+    c.shadowBlur = 8;
+    c.beginPath();
+    c.moveTo(-10, 0); c.lineTo(10, 0);
+    c.moveTo(0, -10); c.lineTo(0, 10);
+    c.stroke();
+    c.fillStyle = COL.white;
+    c.fillRect(-1, -1, 2, 2);
+  }
+  c.restore();
+}
+
+/* ============================================================
+   ОБРАБОТКА КЛИКОВ (hit-testing)
+   ============================================================ */
+function handleClick(){
+  if(Game.scene === 'splash'){
+    if(Input.hoverId === 'start'){
+      Sound.click();
+      resetGame();
+      NarrativeEngine.startDialog(STORY[0], () => {
+        TaskEngine.startTask(0);
+      });
+    }
+    return;
+  }
+
+  if(Game.scene === 'dialog'){
+    NarrativeEngine.advanceDialog();
+    return;
+  }
+
+  if(Game.scene === 'hack'){
+    const task = Game.activeTask;
+    if(!task) return;
+
+    if(task.type === 'choice'){
+      if(Input.hoverId && Input.hoverId.startsWith('option_')){
+        const idx = parseInt(Input.hoverId.split('_')[1], 10);
+        Sound.click();
+        TaskEngine.submitChoice(idx);
+      }
+    } else if(task.type === 'drag'){
+      // Клик по заполненному слоту — вернуть чип
+      if(Input.hoverId && Input.hoverId.startsWith('slot_')){
+        const idx = parseInt(Input.hoverId.split('_')[1], 10);
+        if(Game.dragState.slots[idx] !== null){
+          Game.dragState.slots[idx] = null;
+          Sound.click();
+        }
+      }
+      // Клик по кнопке ПРОВЕРИТЬ
+      if(Input.hoverId === 'submit'){
+        Sound.click();
+        TaskEngine.submitDrag();
+      }
+      // Начало drag&drop по чипу
+      if(!Input.dragChip && Input.hoverId && Input.hoverId.startsWith('chip_')){
+        const idx = parseInt(Input.hoverId.split('_')[1], 10);
+        const used = Game.dragState.slots.some(v => v === idx);
+        if(!used){
+          const L = getTaskLayout(task);
+          const ch = L.chips[idx];
+          Input.dragChip = { idx, w: ch.w, h: ch.h };
+          Input.dragOffset = { x: Input.mx - ch.x, y: Input.my - ch.y };
+          Input.dragTrail = [];
+          Sound.click();
+          Particles.spawn(Input.mx, Input.my, COL.cyan, 10, 60);
+        }
+      }
+    }
+    return;
+  }
+
+  if(Game.scene === 'result'){
+    // клик ускоряет переход
+    if(Game.resultTimer > 0.4){
+      TaskEngine.next();
+    }
+    return;
+  }
+
+  if(Game.scene === 'gameover'){
+    if(Input.hoverId === 'restart'){
+      Sound.click();
+      resetGame();
+      Game.scene = 'splash';
+    }
+    return;
+  }
+
+  if(Game.scene === 'win'){
+    Sound.click();
+    Game.scene = 'credits';
+    Game.creditsY = 0;
+    return;
+  }
+
+  if(Game.scene === 'credits'){
+    if(Game.creditsY > 400){
+      Game.scene = 'splash';
+      resetGame();
+    }
+    return;
+  }
+}
+
+/* Обработка отпускания мыши (drop) */
+function handleRelease(){
+  if(Game.scene === 'hack' && Game.activeTask && Game.activeTask.type === 'drag' && Input.dragChip){
+    const task = Game.activeTask;
+    const L = getTaskLayout(task);
+    const drag = Input.dragChip;
+
+    // Проверяем попадание в слот
+    let placed = false;
+    for(let i=0;i<L.slots.length;i++){
+      const s = L.slots[i];
+      const cx = Input.mx, cy = Input.my;
+      const chipCenterX = cx;
+      const chipCenterY = cy;
+      if(chipCenterX >= s.x - 20 && chipCenterX <= s.x + s.w + 20 &&
+         chipCenterY >= s.y - 20 && chipCenterY <= s.y + s.h + 20){
+        // Если слот занят — освобождаем
+        Game.dragState.slots[i] = drag.idx;
+        Sound.snap();
+        Particles.spawn(s.x + s.w/2, s.y + s.h/2, COL.green, 14, 90);
+        placed = true;
+        break;
+      }
+    }
+
+    if(!placed){
+      // вернуть в исходную позицию (просто ничего не делаем)
+      Particles.spawn(Input.mx, Input.my, COL.dim, 6, 40);
+    }
+
+    Input.dragChip = null;
+    Input.dragTrail = [];
+  }
+}
+
+/* ============================================================
+   ГЛАВНЫЙ ЦИКЛ
+   ============================================================ */
+function loop(now){
+  let dt = (now - lastTime) / 1000;
+  lastTime = now;
+  if(dt > 0.1) dt = 0.1;
+  if(dt < 0) dt = 0;
+
+  update(dt);
+  render();
+
+  // обработка нажатий (после отрисовки, чтобы хотспоты были актуальны)
+  if(Input.justPressed){
+    Input.justPressed = false;
+    handleClick();
+  }
+  if(Input.justReleased){
+    Input.justReleased = false;
+    handleRelease();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+/* ============================================================
+   МАСШТАБИРОВАНИЕ CANVAS
+   ============================================================ */
+function resize(){
+  const wrap = document.getElementById('wrap');
+  const ww = wrap.clientWidth;
+  const wh = wrap.clientHeight;
+  const scale = Math.min(ww / W, wh / H);
+  canvas.style.width = Math.floor(W * scale) + 'px';
+  canvas.style.height = Math.floor(H * scale) + 'px';
+}
+window.addEventListener('resize', resize);
+
+/* ============================================================
+   СТАРТ
+   ============================================================ */
+Rain.init();
+AntiCheat.init();
+resize();
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
